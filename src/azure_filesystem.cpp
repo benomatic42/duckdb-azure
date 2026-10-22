@@ -207,7 +207,7 @@ int64_t AzureStorageFileSystem::Read(FileHandle &handle, void *buffer, int64_t n
 	return nr_bytes;
 }
 
-static string GetContextKeyPath(optional_ptr<FileOpener> opener, const string &path, const AzureParsedUrl &parsed) {
+static string GetContextKeyPath(SecretMatch &secret_match, const AzureParsedUrl &parsed) {
 	// context key == proto://{storage_account}{.}{endpoint}
 	// when storage account / endpoint unavailable, try to fetch via secret manager
 	string account;
@@ -218,7 +218,6 @@ static string GetContextKeyPath(optional_ptr<FileOpener> opener, const string &p
 		endpoint = parsed.endpoint;
 	} else {
 		// no storage account? map it from the secret if possible
-		auto secret_match = LookupSecret(opener, path);
 		if (secret_match.HasMatch()) {
 			const auto &secret = dynamic_cast<const KeyValueSecret &>(secret_match.GetSecret());
 
@@ -245,6 +244,14 @@ static string GetContextKeyPath(optional_ptr<FileOpener> opener, const string &p
 	return has_account ? account : endpoint;
 }
 
+static string GetContextCredentialKey(SecretMatch &secret_match) {
+	if (!secret_match.HasMatch()) {
+		return "anonymous";
+	}
+	auto &secret = secret_match.GetSecret();
+	return secret_match.secret_entry->storage_mode + "." + secret.GetName() + "/" + secret.GetProvider();
+}
+
 shared_ptr<AzureContextState> AzureStorageFileSystem::GetOrCreateStorageContext(optional_ptr<FileOpener> opener,
                                                                                 const string &path,
                                                                                 const AzureParsedUrl &parsed_url) {
@@ -255,20 +262,24 @@ shared_ptr<AzureContextState> AzureStorageFileSystem::GetOrCreateStorageContext(
 	}
 	auto client_context = FileOpener::TryGetClientContext(opener);
 
-	shared_ptr<AzureContextState> result;
 	if (azure_context_caching && client_context) {
-		string key_path = GetContextKeyPath(opener, path, parsed_url);
+		auto secret_match = LookupSecret(opener, path);
+		string key_path = GetContextKeyPath(secret_match, parsed_url);
 		auto &registered_state = client_context->registered_state;
 
 		// Ok, now use account in key, or otherwise skip the cache
 		if (!key_path.empty()) {
-			auto context_key = GetContextPrefix() + key_path;
-			result = registered_state->Get<AzureContextState>(context_key);
-			if (!result || !result->IsValid()) {
-				result = CreateStorageContext(opener, path, parsed_url);
-				registered_state->Insert(context_key, result);
+			// A client built for another secret (or none) on the same account must not serve this path
+			auto context_key = GetContextPrefix() + key_path + "#" + GetContextCredentialKey(secret_match);
+			auto result = registered_state->Get<AzureContextState>(context_key);
+			if (result && result->IsValid()) {
 				return result;
 			}
+			result = CreateStorageContext(opener, path, parsed_url);
+			// Insert keeps an existing entry, and the one from an earlier query is invalid
+			registered_state->Remove(context_key);
+			registered_state->Insert(context_key, result);
+			return result;
 		}
 	}
 
