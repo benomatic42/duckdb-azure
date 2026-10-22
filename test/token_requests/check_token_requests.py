@@ -40,9 +40,25 @@ CASES = [
         tokens=1,
     ),
     dict(
-        name="two queries on one connection",
+        name="two queries share the token",
         sql="SELECT sum(x) FROM read_csv('az://c/*.csv');\nSELECT sum(x) FROM read_csv('az://c/f1.csv');",
         expected="6\n1",
+        tokens=1,
+    ),
+    dict(
+        name="a replaced secret gets a new token",
+        sql="""SELECT sum(x) FROM read_csv('az://c/*.csv');
+CREATE OR REPLACE SECRET mi (TYPE azure, PROVIDER managed_identity, CLIENT_ID 'other', ACCOUNT_NAME 'acct', ENDPOINT 'localhost:{port}');
+SELECT sum(x) FROM read_csv('az://c/f1.csv');""",
+        expected="6\ntrue\n1",
+        tokens=2,
+    ),
+    dict(
+        name="CACHE_TOKEN_CREDENTIAL false gets a token per query",
+        sql="""CREATE OR REPLACE SECRET mi (TYPE azure, PROVIDER managed_identity, CACHE_TOKEN_CREDENTIAL false, ACCOUNT_NAME 'acct', ENDPOINT 'localhost:{port}');
+SELECT sum(x) FROM read_csv('az://c/*.csv');
+SELECT sum(x) FROM read_csv('az://c/f1.csv');""",
+        expected="true\n6\n1",
         tokens=2,
     ),
     dict(
@@ -207,7 +223,7 @@ def main(shell, extension):
     failed = 0
     for case in CASES:
         Imds.requests, Imds.throttle = 0, case.get("throttle", 0)
-        sql = SETUP.format(extension=extension, port=blob_port) + case["sql"]
+        sql = (SETUP + case["sql"]).format(extension=extension, port=blob_port)
         run = subprocess.run(
             [shell, "-unsigned", "-csv", "-noheader"], input=sql, env=env, capture_output=True, text=True
         )

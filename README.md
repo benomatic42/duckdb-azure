@@ -99,6 +99,28 @@ IDs may be specified.
 
 See also [Azure Identity Managed Identity Support](https://github.com/Azure/azure-sdk-for-cpp/tree/main/sdk/identity/azure-identity#managed-identity-support)
 
+### Token Credential Caching
+
+By default, credential objects are reused across SQL statements and connections of one database, so
+the Azure SDK's internal token cache survives query boundaries and avoids redundant authentication
+round-trips. To disable this, set `CACHE_TOKEN_CREDENTIAL = false`:
+
+```sql
+CREATE SECRET secret_cli (
+    TYPE AZURE,
+    PROVIDER CREDENTIAL_CHAIN,
+    CHAIN 'cli',
+    ACCOUNT_NAME '⟨storage account name⟩',
+    CACHE_TOKEN_CREDENTIAL false
+);
+```
+
+Updating or replacing an Azure secret invalidates its cached credential; the next query
+will create a fresh one. However, out-of-band credential changes — such as `az account logout` —
+cannot be detected and will not invalidate the cache. Setting `CACHE_TOKEN_CREDENTIAL = false`
+disables caching for that secret, so a new credential is created for each storage client,
+ensuring any behind-the-scenes credential changes are picked up promptly.
+
 ## Writing
 
 Writing to Azure Storage stages blocks during upload; staged blocks are not
@@ -126,28 +148,6 @@ The block size can be any positive value up to 4,000 MiB (Azure's per-request li
 |---|---|---|
 | `azure_write_block_size` | `8MiB` | Size of each block for Blob/DFS writes. `0` restores the default. Max 4,000 MiB. Increase to raise the file size ceiling. |
 | `azure_write_staged_blocks_per_commit` | `0` | Blocks staged before an intermediate commit. `0` disables intermediate commits; partial writes are not visible until the file is closed. |
-
-### Token Credential Caching
-
-By default, credential objects are reused across SQL statements so the Azure SDK's internal token
-cache survives query boundaries and avoids redundant authentication round-trips. To disable this,
-set `CACHE_TOKEN_CREDENTIAL = false`:
-
-```sql
-CREATE SECRET secret_cli (
-    TYPE AZURE,
-    PROVIDER CREDENTIAL_CHAIN,
-    CHAIN 'cli',
-    ACCOUNT_NAME '⟨storage account name⟩',
-    CACHE_TOKEN_CREDENTIAL false
-);
-```
-
-Updating or replacing an Azure secret invalidates its cached credential; the next query
-will create a fresh one. However, out-of-band credential changes — such as `az account logout` —
-cannot be detected and will not invalidate the cache. Setting `CACHE_TOKEN_CREDENTIAL = false`
-disables caching for that secret, so a new credential is created from scratch for each query,
-ensuring any behind-the-scenes credential changes are picked up promptly.
 
 ## Supported architectures
 

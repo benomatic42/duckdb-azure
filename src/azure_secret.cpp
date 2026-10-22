@@ -161,7 +161,6 @@ static unique_ptr<BaseSecret> CreateAzureSecretFromAccessToken(ClientContext &co
 
 	// Manage specific secret option
 	CopySecret("access_token", input, *result);
-	CopySecret("cache_token_credential", input, *result);
 
 	// Redact sensible keys
 	RedactCommonKeys(*result);
@@ -227,7 +226,6 @@ void CreateAzureSecretFunctions::Register(ExtensionLoader &loader) {
 	// Register the access_token secret provider
 	CreateSecretFunction access_token_function = {type, "access_token", CreateAzureSecretFromAccessToken};
 	access_token_function.named_parameters["access_token"] = LogicalType::VARCHAR;
-	access_token_function.named_parameters["cache_token_credential"] = LogicalType::BOOLEAN;
 	RegisterCommonSecretParameters(access_token_function);
 	loader.RegisterFunction(access_token_function);
 }

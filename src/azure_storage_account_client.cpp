@@ -11,6 +11,7 @@
 #include "duckdb/main/database.hpp"
 #include "duckdb/main/secret/secret.hpp"
 #include "duckdb/main/secret/secret_manager.hpp"
+#include "duckdb/storage/object_cache.hpp"
 #include "http_logging_policy.hpp"
 #include "http_state_policy.hpp"
 #include "zstd/common/xxhash.hpp"
@@ -308,49 +309,51 @@ CreateAccessTokenCredential(const KeyValueSecret &secret) {
 	return std::make_shared<AccessTokenCredential>(access_token);
 }
 
-// Credential cache entry: persists across QueryEnd() calls since we intentionally
-// don't override QueryEnd(). The Azure SDK's internal TokenCache handles per-token
-// expiry and refresh — we just need to keep the credential object alive.
-struct AzureCredentialState : public ClientContextState {
-	AzureCredentialState(std::shared_ptr<Azure::Core::Credentials::TokenCredential> cred, string fp)
-	    : credential(std::move(cred)), fingerprint(std::move(fp)) {
+// Keeps a credential alive for the database's lifetime, so the SDK's per-credential token cache (refresh
+// shortly before expiry) also serves later queries and other connections.
+class AzureCredentialCacheEntry : public ObjectCacheEntry {
+public:
+	static string ObjectType() {
+		return "azure_token_credential";
 	}
-	std::shared_ptr<Azure::Core::Credentials::TokenCredential> credential;
+	string GetObjectType() override {
+		return ObjectType();
+	}
+	optional_idx GetEstimatedCacheMemory() const override {
+		// not evictable: dropping a credential costs a token request, not memory
+		return optional_idx();
+	}
+
+public:
+	mutex lock;
 	std::string fingerprint;
+	std::shared_ptr<Azure::Core::Credentials::TokenCredential> credential;
 };
 
-static std::string FingerprintSecret(const KeyValueSecret &secret) {
-	std::string content;
-	// NOTE: this key ordering is safe because secret_map is an ordered tree
-	for (const auto &kv : secret.secret_map) {
-		content += kv.first + "=" + kv.second.ToString() + ";";
-	}
-	auto hash = duckdb_zstd::XXH64(content.c_str(), content.size(), 0);
-	return std::to_string(hash);
+static std::string Fingerprint(const std::string &content) {
+	return std::to_string(duckdb_zstd::XXH64(content.c_str(), content.size(), 0));
 }
 
+// One creation per key: concurrent file opens wait for the first one instead of each fetching a token
+template <class CreateFn>
 static std::shared_ptr<Azure::Core::Credentials::TokenCredential>
-GetCachedCredential(optional_ptr<FileOpener> opener, const std::string &key, const std::string &fp) {
-	auto ctx = FileOpener::TryGetClientContext(opener);
-	if (!ctx) {
-		return nullptr;
+GetOrCreateCachedCredential(optional_ptr<FileOpener> opener, const std::string &key, const std::string &fingerprint,
+                            CreateFn create_fn) {
+	auto db = FileOpener::TryGetDatabase(opener);
+	if (!db) {
+		return create_fn();
 	}
-	auto entry = ctx->registered_state->Get<AzureCredentialState>(key);
-	if (!entry || entry->fingerprint != fp) {
-		return nullptr;
+	auto entry = db->GetObjectCache().GetOrCreate<AzureCredentialCacheEntry>(AzureCredentialCacheEntry::ObjectType() +
+	                                                                         ":" + key);
+	if (!entry) {
+		return create_fn();
+	}
+	lock_guard<mutex> guard(entry->lock);
+	if (!entry->credential || entry->fingerprint != fingerprint) {
+		entry->credential = create_fn();
+		entry->fingerprint = fingerprint;
 	}
 	return entry->credential;
-}
-
-static void CacheTokenCredential(optional_ptr<FileOpener> opener, const std::string &key,
-                                 std::shared_ptr<Azure::Core::Credentials::TokenCredential> cred,
-                                 const std::string &fp) {
-	auto ctx = FileOpener::TryGetClientContext(opener);
-	if (!ctx) {
-		return;
-	}
-	ctx->registered_state->Remove(key);
-	ctx->registered_state->Insert(key, make_shared_ptr<AzureCredentialState>(std::move(cred), fp));
 }
 
 static std::shared_ptr<Azure::Core::Http::HttpTransport>
@@ -428,35 +431,51 @@ static Azure::Core::Http::Policies::TransportOptions GetTransportOptions(const s
 	return transport_options;
 }
 
-static Azure::Core::Http::Policies::TransportOptions GetTransportOptions(optional_ptr<FileOpener> opener,
-                                                                         const KeyValueSecret &secret) {
-	auto transport_option_type = TryGetCurrentSetting(opener, "azure_transport_option_type");
+struct TransportSettings {
+	std::string type;
+	std::string proxy;
+	std::string proxy_user_name;
+	std::string proxy_password;
 
-	std::string http_proxy;
+	std::string FingerprintInput() const {
+		return type + ";" + proxy + ";" + proxy_user_name + ";" + proxy_password + ";";
+	}
+};
+
+static Azure::Core::Http::Policies::TransportOptions GetTransportOptions(const TransportSettings &settings) {
+	return GetTransportOptions(settings.type, settings.proxy, settings.proxy_user_name, settings.proxy_password);
+}
+
+static TransportSettings GetTransportSettings(optional_ptr<FileOpener> opener, const KeyValueSecret &secret) {
+	TransportSettings settings;
+	settings.type = TryGetCurrentSetting(opener, "azure_transport_option_type");
+
 	auto http_proxy_val = secret.TryGetValue("http_proxy");
 	if (!http_proxy_val.IsNull()) {
-		http_proxy = http_proxy_val.ToString();
+		settings.proxy = http_proxy_val.ToString();
 	} else {
 		// Keep honoring the env variable if present
 		auto *http_proxy_env = std::getenv("HTTP_PROXY");
 		if (http_proxy_env != nullptr) {
-			http_proxy = http_proxy_env;
+			settings.proxy = http_proxy_env;
 		}
 	}
 
-	std::string http_proxy_username;
 	auto http_proxy_username_val = secret.TryGetValue("proxy_user_name");
 	if (!http_proxy_username_val.IsNull()) {
-		http_proxy_username = http_proxy_username_val.ToString();
+		settings.proxy_user_name = http_proxy_username_val.ToString();
 	}
 
-	std::string http_proxy_password;
 	auto http_proxy_password_val = secret.TryGetValue("proxy_password");
 	if (!http_proxy_password_val.IsNull()) {
-		http_proxy_password = http_proxy_password_val.ToString();
+		settings.proxy_password = http_proxy_password_val.ToString();
 	}
+	return settings;
+}
 
-	return GetTransportOptions(transport_option_type, http_proxy, http_proxy_username, http_proxy_password);
+static Azure::Core::Http::Policies::TransportOptions GetTransportOptions(optional_ptr<FileOpener> opener,
+                                                                         const KeyValueSecret &secret) {
+	return GetTransportOptions(GetTransportSettings(opener, secret));
 }
 
 static Azure::Storage::Blobs::BlobServiceClient
@@ -512,24 +531,21 @@ GetDfsStorageAccountClientFromConfigProvider(optional_ptr<FileOpener> opener, co
 	return Azure::Storage::Files::DataLake::DataLakeServiceClient(account_url, dfs_options);
 }
 
-// Retrieves a cached credential by fingerprint, or creates and caches a new one via create_fn.
-// If secret.cache_token_credential==false, then do not cache. (Useful e.g. when using the az cli,
-// to where a logout is expected to have effect on next query.)
+// CACHE_TOKEN_CREDENTIAL false opts out, e.g. so that `az logout` takes effect on the next query
 template <class CreateFn>
 static std::shared_ptr<Azure::Core::Credentials::TokenCredential>
 GetOrCreateCredential(optional_ptr<FileOpener> opener, const KeyValueSecret &secret, CreateFn create_fn) {
-	auto fp = FingerprintSecret(secret);
-	auto cache_key = std::string("azure_cred:secret:") + secret.GetName();
-	auto ctc_val = secret.TryGetValue("cache_token_credential");
-	auto use_cache = ctc_val.IsNull() || ctc_val.GetValue<bool>();
-	auto cred = use_cache ? GetCachedCredential(opener, cache_key, fp) : nullptr;
-	if (!cred) {
-		cred = create_fn();
-		if (use_cache) {
-			CacheTokenCredential(opener, cache_key, cred, fp);
-		}
+	auto cache_val = secret.TryGetValue("cache_token_credential");
+	if (!cache_val.IsNull() && !cache_val.GetValue<bool>()) {
+		return create_fn();
 	}
-	return cred;
+	// Provider and transport shape the credential too; a change to either must not reuse it
+	std::string content = secret.GetType() + ";" + secret.GetProvider() + ";";
+	for (const auto &kv : secret.secret_map) {
+		content += kv.first + "=" + kv.second.ToString() + ";";
+	}
+	content += GetTransportSettings(opener, secret).FingerprintInput();
+	return GetOrCreateCachedCredential(opener, "secret:" + secret.GetName(), Fingerprint(content), create_fn);
 }
 
 static Azure::Storage::Blobs::BlobServiceClient
@@ -642,7 +658,7 @@ static Azure::Storage::Blobs::BlobServiceClient
 GetBlobStorageAccountClientFromAccessTokenProvider(optional_ptr<FileOpener> opener, const KeyValueSecret &secret,
                                                    const AzureParsedUrl &azure_parsed_url) {
 	auto transport_options = GetTransportOptions(opener, secret);
-	auto cred = GetOrCreateCredential(opener, secret, [&]() { return CreateAccessTokenCredential(secret); });
+	auto cred = CreateAccessTokenCredential(secret);
 	auto account_url =
 	    azure_parsed_url.is_fully_qualified ? AccountUrl(azure_parsed_url) : AccountUrl(secret, DEFAULT_BLOB_ENDPOINT);
 	auto blob_options = ToBlobClientOptions(transport_options, opener);
@@ -653,7 +669,7 @@ static Azure::Storage::Files::DataLake::DataLakeServiceClient
 GetDfsStorageAccountClientFromAccessTokenProvider(optional_ptr<FileOpener> opener, const KeyValueSecret &secret,
                                                   const AzureParsedUrl &azure_parsed_url) {
 	auto transport_options = GetTransportOptions(opener, secret);
-	auto cred = GetOrCreateCredential(opener, secret, [&]() { return CreateAccessTokenCredential(secret); });
+	auto cred = CreateAccessTokenCredential(secret);
 	auto account_url =
 	    azure_parsed_url.is_fully_qualified ? AccountUrl(azure_parsed_url) : AccountUrl(secret, DEFAULT_DFS_ENDPOINT);
 	auto dfs_options = ToDfsClientOptions(transport_options, opener);
@@ -700,15 +716,17 @@ GetDfsStorageAccountClient(optional_ptr<FileOpener> opener, const KeyValueSecret
 	throw InvalidInputException("Unsupported provider type %s for azure", provider);
 }
 
+static TransportSettings GetTransportSettings(optional_ptr<FileOpener> opener) {
+	TransportSettings settings;
+	settings.type = TryGetCurrentSetting(opener, "azure_transport_option_type");
+	settings.proxy = TryGetCurrentSetting(opener, "azure_http_proxy");
+	settings.proxy_user_name = TryGetCurrentSetting(opener, "azure_proxy_user_name");
+	settings.proxy_password = TryGetCurrentSetting(opener, "azure_proxy_password");
+	return settings;
+}
+
 static Azure::Core::Http::Policies::TransportOptions GetTransportOptions(optional_ptr<FileOpener> opener) {
-	auto azure_transport_option_type = TryGetCurrentSetting(opener, "azure_transport_option_type");
-
-	// Load proxy options
-	auto http_proxy = TryGetCurrentSetting(opener, "azure_http_proxy");
-	auto http_proxy_user_name = TryGetCurrentSetting(opener, "azure_proxy_user_name");
-	auto http_proxy_password = TryGetCurrentSetting(opener, "azure_proxy_password");
-
-	return GetTransportOptions(azure_transport_option_type, http_proxy, http_proxy_user_name, http_proxy_password);
+	return GetTransportOptions(GetTransportSettings(opener));
 }
 
 static Azure::Storage::Blobs::BlobServiceClient GetBlobStorageAccountClient(optional_ptr<FileOpener> opener,
@@ -747,17 +765,10 @@ static Azure::Storage::Blobs::BlobServiceClient GetBlobStorageAccountClient(opti
 	// Credential chain secret equivalent
 	auto credential_chain = TryGetCurrentSetting(opener, "azure_credential_chain");
 	if (!credential_chain.empty()) {
-		// Settings-based credentials use a singleton cache key; any change to
-		// azure_credential_chain (the only setting that determines credential type)
-		// produces a different fingerprint and evicts the cached credential.
-		auto cache_key = std::string("azure_cred:settings");
-		auto hash = duckdb_zstd::XXH64(credential_chain.c_str(), credential_chain.size(), 0);
-		auto fp = std::to_string(hash);
-		auto cred = GetCachedCredential(opener, cache_key, fp);
-		if (!cred) {
-			cred = CreateChainedTokenCredential(credential_chain, transport_options);
-			CacheTokenCredential(opener, cache_key, cred, fp);
-		}
+		auto fingerprint = Fingerprint(credential_chain + ";" + GetTransportSettings(opener).FingerprintInput());
+		auto cred = GetOrCreateCachedCredential(opener, "settings", fingerprint, [&]() {
+			return CreateChainedTokenCredential(credential_chain, transport_options);
+		});
 		return Azure::Storage::Blobs::BlobServiceClient(account_url, std::move(cred), blob_options);
 	}
 
