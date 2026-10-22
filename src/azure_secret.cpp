@@ -7,6 +7,7 @@
 #include "duckdb/common/unique_ptr.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
 #include "duckdb/main/secret/secret.hpp"
+#include "duckdb/main/secret/secret_manager.hpp"
 
 #include <azure/identity/azure_cli_credential.hpp>
 #include <azure/identity/chained_token_credential.hpp>
@@ -96,6 +97,13 @@ static unique_ptr<BaseSecret> CreateAzureSecretFromCredentialChain(ClientContext
 		if (refresh != "auto") {
 			throw InvalidInputException("Unsupported value '%s' for 'refresh', only 'auto' is supported", refresh);
 		}
+		if (input.persist_type == SecretPersistType::PERSISTENT ||
+		    input.storage_type == SecretManager::LOCAL_FILE_STORAGE_NAME) {
+			throw InvalidInputException(
+			    "REFRESH 'auto' is not supported for persistent secrets: the bearer token would "
+			    "be written to disk");
+		}
+		result->secret_map["refresh"] = Value("auto");
 
 		child_list_t<Value> refresh_info;
 		for (const auto &named_param : input.options) {
@@ -114,6 +122,8 @@ static unique_ptr<BaseSecret> CreateAzureSecretFromCredentialChain(ClientContext
 		result->redact_keys.insert("token");
 		// May contain proxy_password
 		result->redact_keys.insert("refresh_info");
+	} else if (input.options.find("token_scope") != input.options.end()) {
+		throw InvalidInputException("TOKEN_SCOPE requires REFRESH 'auto'");
 	}
 
 	return std::move(result);

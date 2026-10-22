@@ -545,6 +545,10 @@ GetOrCreateCredential(optional_ptr<FileOpener> opener, const KeyValueSecret &sec
 	// Provider and transport shape the credential too; a change to either must not reuse it
 	std::string content = secret.GetType() + ";" + secret.GetProvider() + ";";
 	for (const auto &kv : secret.secret_map) {
+		// a REFRESH 'auto' secret gets a new token on each refresh, but its credential stays the same
+		if (kv.first == "token" || kv.first == "expiration_epoch_ms" || kv.first == "refresh_info") {
+			continue;
+		}
 		content += kv.first + "=" + kv.second.ToString() + ";";
 	}
 	content += GetTransportSettings(opener, secret).FingerprintInput();
