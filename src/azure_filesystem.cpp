@@ -91,19 +91,17 @@ bool AzureStorageFileSystem::LoadFileInfo(AzureFileHandle &handle) {
 	return true;
 }
 
-unique_ptr<FileHandle> AzureStorageFileSystem::OpenFileExtended(const OpenFileInfo &info, FileOpenFlags flags,
-                                                                optional_ptr<FileOpener> opener) {
-	auto handle = CreateHandle(info, flags, opener);
-	if (handle && opener) {
-		handle->TryAddLogger(*opener);
+unique_ptr<FileHandle> AzureStorageFileSystem::OpenFileExtended(Context &context, const OpenFileInfo &info, FileOpenFlags flags) {
+	auto handle = CreateHandle(info, flags, context);
+	if (handle) {
+		handle->TryAddLogger(context);
 		DUCKDB_LOG_FILE_SYSTEM_OPEN((*handle));
 	}
 	return std::move(handle);
 }
 
-unique_ptr<FileHandle> AzureStorageFileSystem::OpenFile(const string &path, FileOpenFlags flags,
-                                                        optional_ptr<FileOpener> opener) {
-	return OpenFileExtended(OpenFileInfo(path), flags, opener);
+unique_ptr<FileHandle> AzureStorageFileSystem::OpenFile(Context &context, const string &path, FileOpenFlags flags) {
+	return OpenFileExtended(context, OpenFileInfo(path), flags);
 }
 
 int64_t AzureStorageFileSystem::GetFileSize(FileHandle &handle) {
@@ -207,7 +205,7 @@ int64_t AzureStorageFileSystem::Read(FileHandle &handle, void *buffer, int64_t n
 	return nr_bytes;
 }
 
-static string GetContextKeyPath(optional_ptr<FileOpener> opener, const string &path, const AzureParsedUrl &parsed) {
+static string GetContextKeyPath(Context &context, const string &path, const AzureParsedUrl &parsed) {
 	// context key == proto://{storage_account}{.}{endpoint}
 	// when storage account / endpoint unavailable, try to fetch via secret manager
 	string account;
@@ -218,7 +216,7 @@ static string GetContextKeyPath(optional_ptr<FileOpener> opener, const string &p
 		endpoint = parsed.endpoint;
 	} else {
 		// no storage account? map it from the secret if possible
-		auto secret_match = LookupSecret(opener, path);
+		auto secret_match = LookupSecret(context, path);
 		if (secret_match.HasMatch()) {
 			const auto &secret = dynamic_cast<const KeyValueSecret &>(secret_match.GetSecret());
 
@@ -245,56 +243,55 @@ static string GetContextKeyPath(optional_ptr<FileOpener> opener, const string &p
 	return has_account ? account : endpoint;
 }
 
-shared_ptr<AzureContextState> AzureStorageFileSystem::GetOrCreateStorageContext(optional_ptr<FileOpener> opener,
+shared_ptr<AzureContextState> AzureStorageFileSystem::GetOrCreateStorageContext(Context &context,
                                                                                 const string &path,
                                                                                 const AzureParsedUrl &parsed_url) {
 	Value value;
 	bool azure_context_caching = true;
-	if (FileOpener::TryGetCurrentSetting(opener, "azure_context_caching", value)) {
+	if (context.TryGetCurrentSetting("azure_context_caching", value)) {
 		azure_context_caching = value.GetValue<bool>();
 	}
-	auto client_context = FileOpener::TryGetClientContext(opener);
 
 	shared_ptr<AzureContextState> result;
-	if (azure_context_caching && client_context) {
-		string key_path = GetContextKeyPath(opener, path, parsed_url);
-		auto &registered_state = client_context->registered_state;
+	if (azure_context_caching && context.IsClient()) {
+		string key_path = GetContextKeyPath(context, path, parsed_url);
+		auto &registered_state = context.GetRegisteredState();
 
 		// Ok, now use account in key, or otherwise skip the cache
 		if (!key_path.empty()) {
 			auto context_key = GetContextPrefix() + key_path;
-			result = registered_state->Get<AzureContextState>(context_key);
+			result = registered_state.Get<AzureContextState>(context_key);
 			if (!result || !result->IsValid()) {
-				result = CreateStorageContext(opener, path, parsed_url);
-				registered_state->Insert(context_key, result);
+				result = CreateStorageContext(context, path, parsed_url);
+				registered_state.Insert(context_key, result);
 				return result;
 			}
 		}
 	}
 
-	return CreateStorageContext(opener, path, parsed_url);
+	return CreateStorageContext(context, path, parsed_url);
 }
 
-AzureOptions AzureStorageFileSystem::ParseAzureOptions(optional_ptr<FileOpener> opener) {
+AzureOptions AzureStorageFileSystem::ParseAzureOptions(Context &context) {
 	AzureOptions options;
 
 	Value concurrency_val;
-	if (FileOpener::TryGetCurrentSetting(opener, "azure_read_transfer_concurrency", concurrency_val)) {
+	if (context.TryGetCurrentSetting("azure_read_transfer_concurrency", concurrency_val)) {
 		options.read_transfer_concurrency = concurrency_val.GetValue<int32_t>();
 	}
 
 	Value chunk_size_val;
-	if (FileOpener::TryGetCurrentSetting(opener, "azure_read_transfer_chunk_size", chunk_size_val)) {
+	if (context.TryGetCurrentSetting("azure_read_transfer_chunk_size", chunk_size_val)) {
 		options.read_transfer_chunk_size = chunk_size_val.GetValue<int64_t>();
 	}
 
 	Value buffer_size_val;
-	if (FileOpener::TryGetCurrentSetting(opener, "azure_read_buffer_size", buffer_size_val)) {
+	if (context.TryGetCurrentSetting("azure_read_buffer_size", buffer_size_val)) {
 		options.read_buffer_size = buffer_size_val.GetValue<idx_t>();
 	}
 
 	Value write_block_size_val;
-	if (FileOpener::TryGetCurrentSetting(opener, "azure_write_block_size", write_block_size_val)) {
+	if (context.TryGetCurrentSetting("azure_write_block_size", write_block_size_val)) {
 		auto size = write_block_size_val.GetValue<idx_t>();
 		if (size > AzureOptions::WRITE_BLOCK_SIZE_MAX) {
 			throw InvalidInputException("azure_write_block_size must be at most 4000 MiB");
@@ -303,8 +300,7 @@ AzureOptions AzureStorageFileSystem::ParseAzureOptions(optional_ptr<FileOpener> 
 	}
 
 	Value write_staged_blocks_per_commit_val;
-	if (FileOpener::TryGetCurrentSetting(opener, "azure_write_staged_blocks_per_commit",
-	                                     write_staged_blocks_per_commit_val)) {
+	if (context.TryGetCurrentSetting("azure_write_staged_blocks_per_commit", write_staged_blocks_per_commit_val)) {
 		options.write_staged_blocks_per_commit = write_staged_blocks_per_commit_val.GetValue<idx_t>();
 	}
 
