@@ -37,6 +37,7 @@ class Store:
         self.staged = {}  # DFS: path -> {position: bytes}; Blob: path -> {block id: bytes}
         self.etag = 0
         self.writes = []  # (method, path) of every request that changed a file
+        self.heads = []  # path of every HEAD (Get Properties)
         self.lose_answer = {}  # path -> "drop" | "500": lose the answer to the next successful create of path
 
     def next_etag(self):
@@ -123,6 +124,7 @@ class Mock(http.server.BaseHTTPRequestHandler):
     def do_HEAD(self):
         path, _ = self.parse()
         with STORE.lock:
+            STORE.heads.append(path)
             if path not in STORE.files:
                 return self.reply(404, head=True, error="BlobNotFound")
             headers = dict(self.blob_headers(path), **{"Content-Length": str(len(STORE.files[path]))})
@@ -262,6 +264,10 @@ def cases(run, base, mock):
         with STORE.lock:
             return sum(1 for _, p in STORE.writes if p.endswith(key(name)))
 
+    def heads(name):
+        with STORE.lock:
+            return sum(1 for p in STORE.heads if p == key(name))
+
     # missing file: created, and our content is what lands
     check("missing: created", run("nie", base + "missing.json", "payload"), "created")
     check("missing: content", run("cat", base + "missing.json"), "size=7 content=payload")
@@ -269,7 +275,11 @@ def cases(run, base, mock):
     # existing file: nullptr, nothing written
     run("nie", base + "existing.json", "first")
     before = mutations("existing.json") if mock else None
+    heads_before = heads("existing.json") if mock else None
     check("existing: null", run("nie", base + "existing.json", "second"), "null")
+    if mock:
+        # one attempt and a conflict: another creator's file, no Get Properties to check the token
+        check("existing: no HEAD", str(heads("existing.json") - heads_before), "0")
     check("existing: content unchanged", run("cat", base + "existing.json"), "size=5 content=first")
     if mock:
         check("existing: no write request", str(mutations("existing.json") - before), "0")
@@ -293,9 +303,13 @@ def cases(run, base, mock):
             with STORE.lock:
                 check(f"retried create ({how}): answer was lost", str(key(name) in STORE.lose_answer), "False")
             check(f"retried create ({how}): content", run("cat", base + name), "size=4 content=mine")
+            check(f"retried create ({how}): token checked", str(heads(name) >= 1), "True")
 
     # concurrent creators: exactly one wins, and the file holds that writer's content
+    heads_before = heads("race.json") if mock else None
     race = run("race", base + "race.json", "8")
+    if mock:
+        check("race: no HEAD from the losers", str(heads("race.json") - heads_before), "0")
     check("race: one winner", race, lambda got: got.startswith("winners=1 errors=0 winner=writer-"))
     winner = race.rsplit("winner=", 1)[-1] if "winner=" in race else "?"
     check("race: winner's content", run("cat", base + "race.json"), f"size={len(winner)} content={winner}")

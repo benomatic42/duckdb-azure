@@ -1,6 +1,7 @@
 #include "azure_blob_filesystem.hpp"
 
 #include "azure_http_state.hpp"
+#include "attempt_count_policy.hpp"
 #include "azure_storage_account_client.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/file_opener.hpp"
@@ -299,9 +300,11 @@ bool AzureBlobStorageFileSystem::LoadRemoteFileInfo(AzureFileHandle &handle) {
 		Azure::Storage::Blobs::CommitBlockListOptions create_opts;
 		create_opts.AccessConditions.IfNoneMatch = Azure::ETag::Any();
 		const auto token = NewExclusiveCreateToken();
+		auto attempts = std::make_shared<std::atomic<int>>(0);
 		create_opts.Metadata[EXCLUSIVE_CREATE_TOKEN_KEY] = token;
 		try {
-			auto res_create = afh.blob_client.CommitBlockList({}, create_opts);
+			auto res_create =
+			    afh.blob_client.CommitBlockList({}, create_opts, AttemptCountPolicy::CountingContext(attempts));
 			set_props(false, 0, ToTimestamp(res_create.Value.LastModified), res_create.Value.ETag.ToString());
 			return true;
 		} catch (const Azure::Storage::StorageException &e) {
@@ -310,12 +313,15 @@ bool AzureBlobStorageFileSystem::LoadRemoteFileInfo(AzureFileHandle &handle) {
 			}
 		}
 		// The SDK retries a create whose answer was lost (a dropped connection, a 5xx). If the lost attempt went
-		// through, the retry sees "already exists"; the path then carries our token, and the file is ours.
-		auto res_props = afh.blob_client.GetProperties();
-		if (HasExclusiveCreateToken(res_props.Value.Metadata, token)) {
-			set_props(false, res_props.Value.BlobSize, ToTimestamp(res_props.Value.LastModified),
-			          res_props.Value.ETag.ToString());
-			return true;
+		// through, the retry sees "already exists"; the path then carries our token, and the file is ours. After a
+		// single attempt the conflict is another creator's, so only a retried create (or an uncounted one) checks.
+		if (attempts->load() != 1) {
+			auto res_props = afh.blob_client.GetProperties();
+			if (HasExclusiveCreateToken(res_props.Value.Metadata, token)) {
+				set_props(false, res_props.Value.BlobSize, ToTimestamp(res_props.Value.LastModified),
+				          res_props.Value.ETag.ToString());
+				return true;
+			}
 		}
 		if (afh.flags.ReturnNullIfExists()) {
 			return false;

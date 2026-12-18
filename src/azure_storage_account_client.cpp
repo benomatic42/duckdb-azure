@@ -1,5 +1,7 @@
 #include "azure_storage_account_client.hpp"
 
+#include "attempt_count_policy.hpp"
+
 #include "duckdb/catalog/catalog_transaction.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/file_opener.hpp"
@@ -127,6 +129,9 @@ static T ToClientOptions(const Azure::Core::Http::Policies::TransportOptions &tr
 		// increase the input/output but will not be displayed in the EXPLAIN summary.
 		options.PerOperationPolicies.emplace_back(new HttpStatePolicy(std::move(http_state)));
 	}
+	// Lets an operation see how many attempts it took (an exclusive create skips its token check on the first)
+	options.PerRetryPolicies.emplace_back(new AttemptCountPolicy());
+
 	// Set DuckDB user-agent (per-retry, overrides user-agent after the SDK's built-in telemetry policy)
 	auto db = FileOpener::TryGetDatabase(opener);
 	if (db) {
